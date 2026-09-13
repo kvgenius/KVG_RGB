@@ -3,7 +3,7 @@
 Flask web interface for KVG RGB Controller
 Provides a local web UI for controlling RGB devices
 """
-from flask import Flask, render_template, jsonify, request
+from flask import Flask, render_template, jsonify, request, g
 from .core import RGBController, apply_brightness_saturation
 from .effects import EffectManager
 from .logbuffer import get_handler
@@ -30,16 +30,39 @@ def get_controller():
         _global_controller = RGBController()
     return _global_controller
 
+
 def get_effect_manager():
     """Get or create the global effect manager instance"""
     global _effect_manager
     if _effect_manager is None:
-        _effect_manager = EffectManager()
-        _effect_manager.start()
-        # Load effects from database
         controller = get_controller()
+        _effect_manager = EffectManager(controller)
+        _effect_manager.start()
         _effect_manager.load_effects_from_db(controller.db)
     return _effect_manager
+
+
+def _stop_zone_effect(device_index, zone_index):
+    """Stop a software effect on a zone (DB + live manager).
+
+    Picking a static color has to actually take over the zone. Leaving the
+    rainbow/cycle thread running is what made that zone flash random colors
+    the moment you tried to paint it.
+    """
+    controller = get_controller()
+    controller.db.clear_effect(device_index, zone_index)
+    get_effect_manager().clear_effect(device_index, zone_index)
+
+
+def _stop_device_effects(device_index):
+    """Stop software effects on every zone of a device."""
+    controller = get_controller()
+    try:
+        n_zones = len(controller.client.devices[device_index].zones)
+    except Exception:
+        return
+    for zone_index in range(n_zones):
+        _stop_zone_effect(device_index, zone_index)
 
 
 def build_led_colors(controller, device_index, zone_index, num_leds):
@@ -85,7 +108,7 @@ def _keepalive_loop():
             if applied:
                 logger.info(f"🫀 Keepalive re-asserted {applied} zone colors")
         except Exception as e:
-            logger.error(f"🫀 Keepalive error: {e}")
+            logger.error(f"🫀 Keepalive error: {type(e).__name__}: {e}")
 
 
 def start_keepalive():
@@ -103,7 +126,23 @@ def create_app():
     # Capture logs in memory so the UI's Logs tab can show them. The packaged
     # app is windowed (no console), so this is the only way to see them.
     get_handler()
-    
+
+    # Every write goes over one OpenRGB socket, and Flask serves requests on
+    # parallel threads. Clicking colors quickly interleaved packets from
+    # several requests on that socket; OpenRGB stopped answering, the
+    # connection died, and a half-written zone was left black. Serialize all
+    # state-changing requests on the same lock the keepalive and effects use.
+    @app.before_request
+    def _lock_hardware_writes():
+        if request.method == 'POST':
+            get_controller().hw_lock.acquire()
+            g.hw_locked = True
+
+    @app.teardown_request
+    def _unlock_hardware_writes(exc):
+        if g.pop('hw_locked', False):
+            get_controller().hw_lock.release()
+
     @app.route('/')
     def index():
         """
@@ -238,11 +277,25 @@ def create_app():
             r = int(data['r'])
             g = int(data['g'])
             b = int(data['b'])
-            device_index = data.get('device', None)
-            
+            device_index = data.get('device', data.get('device_index', None))
+            if device_index is not None:
+                device_index = int(device_index)
+
             controller = get_controller()
+            if device_index is not None:
+                _stop_device_effects(device_index)
+            else:
+                for idx in range(len(controller.client.devices)):
+                    _stop_device_effects(idx)
             controller.set_color(r, g, b, device_index)
-            
+
+            # Same as a zone color: a flat color takes over from per-LED control,
+            # or the keepalive keeps skipping the device as "actively managed".
+            targets = [device_index] if device_index is not None else range(len(controller.client.devices))
+            for idx in targets:
+                for zone_idx in range(len(controller.client.devices[idx].zones)):
+                    controller.db.set_led_control_enabled(idx, zone_idx, False)
+
             return jsonify({'success': True})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
@@ -259,6 +312,7 @@ def create_app():
             b = int(data['b'])
             
             controller = get_controller()
+            _stop_zone_effect(device_index, zone_index)
             controller.set_zone_color(device_index, zone_index, r, g, b)
             
             # Disable LED-level control when zone color is set
@@ -1044,18 +1098,23 @@ def create_app():
                 for device_idx, device in enumerate(all_devices):
                     if controller.config.is_device_excluded(device.name):
                         continue
-                    
+
+                    # set_zone_color() repaints every static zone on the device,
+                    # so one call per device restores them all. Calling it per
+                    # zone re-sent the mode and the whole device N times.
+                    first_zone = None
                     for zone_idx in range(len(device.zones)):
-                        # Check if zone has an effect
                         effect_data = controller.db.get_effect(device_idx, zone_idx)
-                        
-                        # Only restore if no effect or static effect
-                        if not effect_data or effect_data[0] == 'static':
-                            color = controller.db.get_color(device_idx, zone_idx)
-                            if color:
-                                r, g, b = color
-                                controller.set_zone_color(device_idx, zone_idx, r, g, b)
-                                restored_count += 1
+                        if effect_data and effect_data[0] != 'static':
+                            continue
+                        color = controller.db.get_color(device_idx, zone_idx)
+                        if color:
+                            restored_count += 1
+                            if first_zone is None:
+                                first_zone = (zone_idx, color)
+                    if first_zone:
+                        zone_idx, (r, g, b) = first_zone
+                        controller.set_zone_color(device_idx, zone_idx, r, g, b)
                 
                 if restored_count > 0:
                     logger.warning(f"🎨 Restored {restored_count} static colors on startup")

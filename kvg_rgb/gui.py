@@ -43,8 +43,30 @@ def _window_icon():
     return str(candidate) if candidate.exists() else None
 
 
+APP_USER_MODEL_ID = 'gerp93.KVG_RGB'
+
+
+def _set_app_user_model_id():
+    """
+    Give the process a fixed Windows AppUserModelID.
+
+    The one-file build runs as a launcher process plus a child that owns the
+    window, and without an explicit ID the taskbar didn't match that window
+    to the pinned shortcut — so a pinned app showed a second icon while it
+    ran. The window then carries this ID, and pinning it stores it too.
+    """
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+
 def run_gui():
     """Start the Flask backend in a background thread and show it in a native window."""
+    _set_app_user_model_id()
     port = _free_port()
     app = create_app()
     print(f"KVG RGB Controller starting on http://127.0.0.1:{port}")

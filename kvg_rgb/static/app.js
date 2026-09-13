@@ -159,9 +159,6 @@ function displayDevices() {
                         // silently do nothing.
                         const hasEffect = zone.effect && zone.effect !== 'static';
                         const perLed = !!zone.led_control_enabled;
-                        // Rainbow/wave synthesize their own hues, so a base color
-                        // is meaningless for them; breathing/cycle use it.
-                        const ignoresBaseColor = zone.effect === 'rainbow' || zone.effect === 'wave';
 
                         const modeBadge = hasEffect
                             ? `<span class="zone-mode-badge mode-effect">${zone.effect}</span>`
@@ -170,6 +167,9 @@ function displayDevices() {
                                 : '';
 
                         const effectLockNote = `Unavailable while the "${zone.effect}" effect is running — set this zone to Static first`;
+                        const colorPickerTitle = hasEffect
+                            ? `Set a static color (stops the ${zone.effect} effect)`
+                            : 'Zone color';
 
                         return `
                         <div class="zone-item-selectable ${isZoneSelected(device.index, originalZoneIndex) ? 'selected' : ''}"
@@ -195,8 +195,7 @@ function displayDevices() {
                                                value="${zone.color ? rgbToHex(zone.color.r, zone.color.g, zone.color.b) : '#000000'}"
                                                onclick="event.stopPropagation()"
                                                onchange="setZoneColorFromPicker(${device.index}, ${originalZoneIndex}, this.value)"
-                                               ${ignoresBaseColor ? 'disabled' : ''}
-                                               title="${ignoresBaseColor ? `The ${zone.effect} effect generates its own colors` : 'Zone color'}">
+                                               title="${colorPickerTitle}">
                                     ` : ''}
                                     <button class="btn-mini"
                                             onclick="event.stopPropagation(); editZoneName(${device.index}, ${originalZoneIndex}, '${zone.name.replace(/'/g, "\\'")}', '${(zone.friendly_name || '').replace(/'/g, "\\'")}')"
@@ -762,9 +761,42 @@ async function clearLogs() {
 
 function copyLogs() {
     const text = logsLines.join('\n');
-    navigator.clipboard.writeText(text)
-        .then(() => updateStatus('✓ Logs copied to clipboard', 'success'))
-        .catch(() => updateStatus('✗ Could not copy logs', 'error'));
+
+    // The desktop build renders this page inside a native WebView2 window
+    // (see gui.py), not a real browser tab. navigator.clipboard.writeText()
+    // needs a permission grant that WebView2 doesn't hand out by default, so
+    // it silently rejects there even though the exact same code works fine
+    // when the app is opened as a browser tab (`kvg-rgb web`). Fall back to
+    // the old execCommand('copy') path, which works in both.
+    const fallbackCopy = () => {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        let ok = false;
+        try {
+            ok = document.execCommand('copy');
+        } catch (e) {
+            ok = false;
+        }
+        document.body.removeChild(textarea);
+        if (ok) {
+            updateStatus('✓ Logs copied to clipboard', 'success');
+        } else {
+            updateStatus('✗ Could not copy logs', 'error');
+        }
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text)
+            .then(() => updateStatus('✓ Logs copied to clipboard', 'success'))
+            .catch(fallbackCopy);
+    } else {
+        fallbackCopy();
+    }
 }
 
 async function toggleKeepalive(enabled) {

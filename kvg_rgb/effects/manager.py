@@ -11,22 +11,31 @@ import json
 import logging
 from typing import Dict, Optional, Tuple
 
+# A zone that keeps failing every frame (bad device/zone index, hardware
+# rejecting the write, ...) gets logged once and then backed off instead of
+# retrying at the full 20 FPS -- otherwise one broken target floods the log
+# at ~20 lines/sec forever and drowns out everything else happening.
+MAX_CONSECUTIVE_FAILURES = 10
+FAILURE_BACKOFF_SECONDS = 5.0
+
 logger = logging.getLogger(__name__)
 
 
 class EffectManager:
-    """Manages per-zone effects in background threads."""
-    
-    def __init__(self, host='localhost', port=6742):
+    """Manages per-zone effects in a background thread.
+
+    Shares RGBController's OpenRGB client (serialized with hw_lock). A second
+    SDK client racing the color-picker thread is what made a zone flash
+    random colors while you were trying to paint it.
+    """
+
+    def __init__(self, controller):
         """
-        Initialize the effect manager.
-        
         Args:
-            host: OpenRGB server host
-            port: OpenRGB server port
+            controller: The shared RGBController. Effects write through its
+                client under controller.hw_lock rather than opening their own.
         """
-        self.host = host
-        self.port = port
+        self.controller = controller
         self.running = False
         self.thread = None
         self.active_effects = {}  # {(device_idx, zone_idx): {'type': ..., 'params': ...}}
@@ -35,6 +44,12 @@ class EffectManager:
         # changes for zones that are currently running an effect.
         self.db = None
         self._adjustments = {}  # {(device_idx, zone_idx): (brightness, saturation)}
+        # Devices we've already put in Direct mode on the *current* connection.
+        # Reset whenever the controller rebuilds its client.
+        self._modes_asserted = set()
+        self._client_id = None
+        # {(device_idx, zone_idx): [consecutive_failure_count, next_retry_time]}
+        self._failures = {}
     
     def start(self):
         """Start the effect manager thread."""
@@ -65,7 +80,11 @@ class EffectManager:
         """
         with self.lock:
             key = (device_index, zone_index)
-            
+            # A newly (re)configured effect deserves a clean shot at running,
+            # not to inherit whatever backoff a previous effect on this zone
+            # had racked up.
+            self._failures.pop(key, None)
+
             if effect_type == 'static':
                 # Remove effect (will show static color)
                 if key in self.active_effects:
@@ -91,6 +110,7 @@ class EffectManager:
         """
         with self.lock:
             key = (device_index, zone_index)
+            self._failures.pop(key, None)
             if key in self.active_effects:
                 del self.active_effects[key]
                 logger.info(f"Cleared effect for device {device_index}, zone {zone_index}")
@@ -104,6 +124,7 @@ class EffectManager:
         """
         self.db = db
         effects = db.get_all_effects()
+        running = []
         with self.lock:
             for device_idx, zone_idx, effect_type, effect_params in effects:
                 if effect_type != 'static':
@@ -114,7 +135,11 @@ class EffectManager:
                         'params': params,
                         'start_time': time.time()
                     }
-        logger.info(f"Loaded {len(effects)} effects from database")
+                    running.append(f"device {device_idx} zone {zone_idx}={effect_type}")
+        logger.info(
+            f"Loaded {len(running)} effects from database"
+            + (f": {', '.join(running)}" if running else "")
+        )
 
     def _refresh_adjustments(self):
         """
@@ -141,67 +166,79 @@ class EffectManager:
     def _run_effects_loop(self):
         """Main effect loop running in background thread.
 
-        This thread owns its own OpenRGB connection, so it needs the same
-        reconnect handling as RGBController.ensure_connected() — a half-open
-        socket silently swallows effect writes, and previously any error here
-        killed the thread outright, so effects stayed dead until the app was
-        restarted.
+        Writes go through the shared RGBController client under hw_lock.
+        Connection liveness is the controller's job (ensure_connected);
+        this loop just applies frames.
         """
-        client = None
-        # Effects run at ~20 FPS; probe the connection roughly every 5s.
-        PROBE_EVERY = 100
-        # ...and re-read brightness/saturation roughly once a second.
+        # Re-read brightness/saturation roughly once a second.
         ADJUST_EVERY = 20
         ticks = 0
 
-        try:
-            while self.running:
-                try:
-                    if client is None:
-                        client = OpenRGBClient(name="KVG_RGB_Effects", address=self.host, port=self.port)
-                        logger.info("Effect manager connected to OpenRGB")
+        while self.running:
+            try:
+                ticks += 1
+                if ticks % ADJUST_EVERY == 1:
+                    self._refresh_adjustments()
 
-                    # Writes are write-only and never notice a dead socket, so
-                    # round-trip periodically to force the failure to surface.
-                    ticks += 1
-                    if ticks % PROBE_EVERY == 0:
-                        client.comms.requestDeviceNum()
+                with self.lock:
+                    effects_to_apply = dict(self.active_effects)
 
-                    if ticks % ADJUST_EVERY == 1:
-                        self._refresh_adjustments()
+                if not effects_to_apply:
+                    time.sleep(0.05)
+                    continue
 
-                    with self.lock:
-                        effects_to_apply = dict(self.active_effects)
+                now = time.time()
+                with self.controller.hw_lock:
+                    self.controller.ensure_connected()
+                    client = self.controller.client
+                    client_id = id(client)
+                    if client_id != self._client_id:
+                        # Fresh Device objects; Direct mode must be asserted again.
+                        self._modes_asserted = set()
+                        self._failures = {}
+                        self._client_id = client_id
 
-                    if effects_to_apply:
-                        # Apply each effect
-                        for (device_idx, zone_idx), effect_data in effects_to_apply.items():
-                            try:
-                                self._apply_effect(client, device_idx, zone_idx, effect_data)
-                            except ConnectionError:
-                                # Connection is gone - let the outer handler rebuild it
-                                raise
-                            except Exception as e:
-                                logger.error(f"Error applying effect to device {device_idx}, zone {zone_idx}: {e}")
+                    for key, effect_data in effects_to_apply.items():
+                        device_idx, zone_idx = key
 
-                    time.sleep(0.05)  # 20 FPS update rate
+                        failure = self._failures.get(key)
+                        if failure and failure[0] >= MAX_CONSECUTIVE_FAILURES and now < failure[1]:
+                            continue
 
-                except Exception as e:
-                    logger.error(f"Effect manager lost its OpenRGB connection, will retry: {e}")
-                    if client is not None:
                         try:
-                            client.disconnect()
-                        except Exception:
-                            pass
-                        client = None
-                    # Back off before retrying so a downed OpenRGB doesn't spin the CPU
-                    time.sleep(2.0)
-        finally:
-            if client:
+                            self._apply_effect(client, device_idx, zone_idx, effect_data)
+                            if key in self._failures:
+                                del self._failures[key]
+                        except ConnectionError:
+                            raise
+                        except Exception as e:
+                            count = failure[0] + 1 if failure else 1
+                            self._failures[key] = [count, now + FAILURE_BACKOFF_SECONDS]
+                            if count <= MAX_CONSECUTIVE_FAILURES:
+                                logger.error(
+                                    f"Error applying effect to device {device_idx}, zone {zone_idx}: "
+                                    f"{type(e).__name__}: {e}"
+                                )
+                            if count == MAX_CONSECUTIVE_FAILURES:
+                                logger.error(
+                                    f"Device {device_idx}, zone {zone_idx} has failed "
+                                    f"{count} times in a row — backing off to every "
+                                    f"{FAILURE_BACKOFF_SECONDS:.0f}s instead of every frame"
+                                )
+
+                time.sleep(0.05)  # 20 FPS update rate
+
+            except Exception as e:
+                logger.error(
+                    f"Effect manager lost its OpenRGB connection, will retry: "
+                    f"{type(e).__name__}: {e}"
+                )
+                self._client_id = None
                 try:
-                    client.disconnect()
+                    self.controller.ensure_connected(force=True)
                 except Exception:
                     pass
+                time.sleep(2.0)
     
     def _apply_effect(self, client: OpenRGBClient, device_idx: int, zone_idx: int, effect_data: dict):
         """
@@ -225,7 +262,6 @@ class EffectManager:
         """
         device = client.devices[device_idx]
         zone = device.zones[zone_idx]
-
         effect_type = effect_data['type']
         params = effect_data['params']
         elapsed = time.time() - effect_data['start_time']

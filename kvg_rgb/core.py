@@ -15,6 +15,78 @@ import json
 
 logger = logging.getLogger(__name__)
 
+# Don't hammer OpenRGB with set_mode on every duplicate color POST. Keepalive
+# passes force=True so idle ASUS boards still get a periodic re-assert.
+_last_mode_assert = {}
+_MODE_ASSERT_COOLDOWN = 3.0
+
+
+def _is_openrgb_disconnect(exc):
+    name = type(exc).__name__.lower()
+    return "disconnect" in name or "connection" in name
+
+
+def assert_direct_mode(device, save=False, force=False):
+    """
+    Put a device into a directly-addressable mode (Direct > Custom > Static).
+
+    Keepalive passes force=True so it still re-sends the mode even when
+    OpenRGB's cache already says Direct — ASUS Aura boards fall back to an
+    onboard pattern while the cache lies. User color writes do not: repeating
+    set_mode on every click (and on the keyboard from the effects thread)
+    was killing the SDK socket, after which nothing would stick.
+    """
+    try:
+        current_mode = device.modes[device.active_mode] if device.active_mode < len(device.modes) else None
+        current_name = current_mode.name if current_mode else "unknown"
+
+        for preferred_mode in ('direct', 'custom', 'static'):
+            for mode in device.modes:
+                if preferred_mode not in mode.name.lower():
+                    continue
+
+                already_selected = current_mode is not None and mode.name == current_mode.name
+                if already_selected and not save and not force:
+                    last = _last_mode_assert.get(device.name, 0.0)
+                    if (time.monotonic() - last) < _MODE_ASSERT_COOLDOWN:
+                        return
+
+                logger.info(f"   modes on {device.name}: {[m.name for m in device.modes]}")
+                logger.info(f"   OpenRGB's cached active mode: {current_name!r}")
+                logger.warning(
+                    f"   → Asserting {mode.name!r} mode"
+                    f" (cached said {current_name!r}{', save=True' if save else ''}"
+                    f"{', force' if force else ''})"
+                )
+                try:
+                    device.set_mode(mode, save=save)
+                except Exception as e:
+                    if save and not _is_openrgb_disconnect(e):
+                        logger.warning(
+                            f"   ⚠️  save failed ({type(e).__name__}: {e}) — retrying without save"
+                        )
+                        device.set_mode(mode)
+                    else:
+                        logger.warning(f"   ⚠️  Could not set mode: {type(e).__name__}: {e}")
+                        if _is_openrgb_disconnect(e):
+                            raise
+                        return
+
+                _last_mode_assert[device.name] = time.monotonic()
+                if not already_selected:
+                    time.sleep(0.2)
+                logger.warning(f"   ✓ Mode set to {mode.name}")
+                return
+
+        logger.warning(
+            f"   ⚠️  {device.name} has no Direct/Custom/Static mode — "
+            f"staying in {current_name!r}; colors may be ignored by the hardware"
+        )
+    except Exception as e:
+        if _is_openrgb_disconnect(e):
+            raise
+        logger.warning(f"   ⚠️  Could not set mode: {type(e).__name__}: {e}")
+
 
 def apply_brightness_saturation(r, g, b, brightness=100, saturation=100):
     """
@@ -53,13 +125,21 @@ class RGBController:
     
     # How long a successful liveness probe is trusted before probing again.
     _VERIFY_TTL = 1.0
+    # Keepalive re-sends the mode at most this often (see _reassert_colors_locked).
+    _KEEPALIVE_MODE_INTERVAL = 60.0
+    # Pause after a mode change before writing colors, so the controller keeps them.
+    _MODE_SETTLE = 0.3
 
     def __init__(self, host='localhost', port=6742):
         """Initialize connection to OpenRGB"""
         self.host = host
         self.port = port
-        self._conn_lock = threading.Lock()
+        # One lock for every OpenRGB SDK call. openrgb-python is not thread-safe,
+        # and a second client (the old effects thread) racing this one is what
+        # made a zone "flash random colors" while you were trying to paint it.
+        self.hw_lock = threading.RLock()
         self._last_verified = 0.0
+        self._last_keepalive_mode = {}
         self.client = OpenRGBClient(name="KVG_RGB", address=host, port=port)
         self.config = get_config()
         # Use database for persistent color storage
@@ -80,7 +160,7 @@ class RGBController:
         restarted. A request/response round-trip is the only thing that
         actually detects that, so do one before touching hardware.
         """
-        with self._conn_lock:
+        with self.hw_lock:
             if not force and (time.monotonic() - self._last_verified) < self._VERIFY_TTL:
                 return False
 
@@ -146,76 +226,37 @@ class RGBController:
             r, g, b: RGB values (0-255)
             device_index: Specific device index, or None for all devices
         """
-        self.ensure_connected()
-        if device_index is not None:
-            device = self.client.devices[device_index]
-            # Check if device is excluded
-            if self.config.is_device_excluded(device.name):
-                return  # Skip excluded device
-            logger.warning(f"\n🎨 Setting device color for {device.name}")
-            logger.warning(f"   Color: RGB({r}, {g}, {b})")
-            # Save device color to database for EVERY zone
-            logger.warning(f"   Saving to DB for {len(device.zones)} zones:")
-            for zone_idx in range(len(device.zones)):
-                self.db.set_color(device_index, zone_idx, r, g, b)
-                logger.warning(f"   ✓ Zone {zone_idx} → RGB({r}, {g}, {b})")
-            # Switch to Direct mode if available
-            self._set_direct_mode(device)
-            # Re-fetch device after mode change
-            device = self.client.devices[device_index]
-            
-            # Apply brightness/saturation per zone
-            logger.warning(f"   Applying brightness/saturation to zones:")
-            for zone_idx in range(len(device.zones)):
-                # Get brightness and saturation for this zone
-                brightness, saturation = self.db.get_brightness_saturation(device_index, zone_idx)
-                
-                # Apply brightness and saturation adjustments
-                adj_r, adj_g, adj_b = apply_brightness_saturation(r, g, b, brightness, saturation)
-                
-                logger.warning(f"   Zone {zone_idx}: RGB({r}, {g}, {b}) → RGB({adj_r}, {adj_g}, {adj_b}) [B:{brightness}% S:{saturation}%]")
-                
-                # Set the zone color with adjustments
-                zone_color = RGBColor(adj_r, adj_g, adj_b)
-                device.zones[zone_idx].set_color(zone_color)
-            
-            # Force update to hardware
-            device.update()
-            logger.warning(f"   ✅ Device updated\n")
-        else:
-            # Get only non-excluded devices
-            devices = list(enumerate(self.get_devices(include_excluded=False)))
-            for idx, device in devices:
-                logger.warning(f"\n🎨 Setting device color for {device.name}")
-                logger.warning(f"   Color: RGB({r}, {g}, {b})")
-                # Save device color to database for EVERY zone
-                logger.warning(f"   Saving to DB for {len(device.zones)} zones:")
-                for zone_idx in range(len(device.zones)):
-                    self.db.set_color(idx, zone_idx, r, g, b)
-                    logger.warning(f"   ✓ Zone {zone_idx} → RGB({r}, {g}, {b})")
-                # Switch to Direct mode if available
-                self._set_direct_mode(device)
-                # Re-fetch device after mode change
-                device = self.client.devices[idx]
-                
-                # Apply brightness/saturation per zone
-                logger.warning(f"   Applying brightness/saturation to zones:")
-                for zone_idx in range(len(device.zones)):
-                    # Get brightness and saturation for this zone
-                    brightness, saturation = self.db.get_brightness_saturation(idx, zone_idx)
-                    
-                    # Apply brightness and saturation adjustments
-                    adj_r, adj_g, adj_b = apply_brightness_saturation(r, g, b, brightness, saturation)
-                    
-                    logger.warning(f"   Zone {zone_idx}: RGB({r}, {g}, {b}) → RGB({adj_r}, {adj_g}, {adj_b}) [B:{brightness}% S:{saturation}%]")
-                    
-                    # Set the zone color with adjustments
-                    zone_color = RGBColor(adj_r, adj_g, adj_b)
-                    device.zones[zone_idx].set_color(zone_color)
-                
-                # Force update to hardware
-                device.update()
-                logger.warning(f"   ✅ Device updated\n")
+        with self.hw_lock:
+            self.ensure_connected()
+            if device_index is not None:
+                self._set_device_color_locked(device_index, r, g, b)
+            else:
+                for idx in range(len(self.client.devices)):
+                    self._set_device_color_locked(idx, r, g, b)
+
+    def _set_device_color_locked(self, device_index, r, g, b):
+        """Paint every zone on one device. Caller holds hw_lock."""
+        device = self.client.devices[device_index]
+        if self.config.is_device_excluded(device.name):
+            return
+        logger.warning(f"\n🎨 Setting device color for {device.name}")
+        logger.warning(f"   Color: RGB({r}, {g}, {b})")
+        logger.warning(f"   Saving to DB for {len(device.zones)} zones:")
+        for zone_idx in range(len(device.zones)):
+            self.db.set_color(device_index, zone_idx, r, g, b)
+            logger.warning(f"   ✓ Zone {zone_idx} → RGB({r}, {g}, {b})")
+        self._set_direct_mode(device)
+        device = self.client.devices[device_index]
+
+        logger.warning(f"   Applying brightness/saturation to zones:")
+        for zone_idx in range(len(device.zones)):
+            brightness, saturation = self.db.get_brightness_saturation(device_index, zone_idx)
+            adj_r, adj_g, adj_b = apply_brightness_saturation(r, g, b, brightness, saturation)
+            logger.warning(f"   Zone {zone_idx}: RGB({r}, {g}, {b}) → RGB({adj_r}, {adj_g}, {adj_b}) [B:{brightness}% S:{saturation}%]")
+            device.zones[zone_idx].set_color(RGBColor(adj_r, adj_g, adj_b), fast=True)
+
+        device.update()
+        logger.warning(f"   ✅ Device updated\n")
     
     def set_zone_color(self, device_index, zone_index, r, g, b):
         """
@@ -226,112 +267,62 @@ class RGBController:
             zone_index: Zone index within the device
             r, g, b: RGB values (0-255)
         """
+        with self.hw_lock:
+            self._set_zone_color_locked(device_index, zone_index, r, g, b)
+
+    def _set_zone_color_locked(self, device_index, zone_index, r, g, b):
+        """Paint one zone, restoring sibling static colors. Caller holds hw_lock."""
         self.ensure_connected()
         device = self.client.devices[device_index]
-        
-        # Check if device is excluded
+
         if self.config.is_device_excluded(device.name):
-            return  # Skip excluded device
-        
-        # Switch to Direct mode
+            return
+
         self._set_direct_mode(device)
-        
-        # Re-fetch device after mode change to get updated state
         device = self.client.devices[device_index]
-        
-        # Get the zone
+
         if zone_index >= len(device.zones):
             raise ValueError(f"Zone {zone_index} does not exist on {device.name}")
-        
-        zone = device.zones[zone_index]
-        color = RGBColor(r, g, b)
-        
-        # Save this zone's color to database
+
         self.db.set_color(device_index, zone_index, r, g, b)
         logger.warning(f"\n🎨 Setting zone color for {device.name}")
         logger.warning(f"   Zone {zone_index} → RGB({r}, {g}, {b})")
-        
-        # Load all colors for this device from database
+
         device_colors = self.db.get_device_colors(device_index)
-        
-        # Build a dict of zone colors from database with brightness/saturation applied
         zone_colors = {}
         for z_idx, db_r, db_g, db_b in device_colors:
-            # Get brightness and saturation for this zone
             brightness, saturation = self.db.get_brightness_saturation(device_index, z_idx)
-            
-            # Apply brightness and saturation adjustments
             adj_r, adj_g, adj_b = apply_brightness_saturation(db_r, db_g, db_b, brightness, saturation)
-            
             zone_colors[z_idx] = RGBColor(adj_r, adj_g, adj_b)
             logger.warning(f"   DB: Zone {z_idx} → RGB({db_r}, {db_g}, {db_b}) → Adjusted RGB({adj_r}, {adj_g}, {adj_b}) [B:{brightness}% S:{saturation}%]")
-        
-        # Apply color to each zone
+
+        # Sibling zones with a running software effect or per-LED/gradient
+        # control are owned by another writer. Painting a flat color over
+        # them (then having that writer immediately paint back) is what made
+        # the zone you just changed look like it was flashing random colors.
         logger.warning(f"\n   Applying colors to {len(device.zones)} zones:")
         for z_idx in range(len(device.zones)):
+            if z_idx != zone_index:
+                effect = self.db.get_effect(device_index, z_idx)
+                if effect and effect[0] != 'static':
+                    logger.warning(f"   ↷ Zone {z_idx} skipped (effect {effect[0]!r} is running)")
+                    continue
+                if self.db.is_led_control_enabled(device_index, z_idx):
+                    logger.warning(f"   ↷ Zone {z_idx} skipped (per-LED control)")
+                    continue
             if z_idx in zone_colors:
                 zone_color = zone_colors[z_idx]
-                device.zones[z_idx].set_color(zone_color)
+                device.zones[z_idx].set_color(zone_color, fast=True)
                 logger.warning(f"   ✓ Zone {z_idx} set to RGB({zone_color.red}, {zone_color.green}, {zone_color.blue})")
             else:
                 logger.warning(f"   ⚠ Zone {z_idx} - No color in database (skipped)")
-        
+
         device.update()
         logger.warning(f"   ✅ Device updated\n")
     
-    def _set_direct_mode(self, device, save=False):
-        """
-        Put a device into a directly-addressable mode (Direct > Custom > Static).
-
-        This deliberately re-sends the mode instead of returning early when
-        `device.active_mode` already looks right. That value is OpenRGB's
-        *cached* copy of the controller state, and these controllers are
-        effectively write-only — so when a board quietly falls back to its
-        onboard effect (ASUS Aura boards do this when they stop receiving
-        updates), the cache still claims "Direct" while the lights are
-        cycling a hardware pattern. Trusting it meant we skipped the switch
-        and then wrote colors the board was ignoring.
-
-        `save` persists the mode to the controller's onboard memory. That
-        survives reboots but writes to flash, so it's reserved for explicit
-        user actions (Reset All) rather than every color change.
-        """
-        try:
-            current_mode = device.modes[device.active_mode] if device.active_mode < len(device.modes) else None
-            current_name = current_mode.name if current_mode else "unknown"
-            logger.info(f"   modes on {device.name}: {[m.name for m in device.modes]}")
-            logger.info(f"   OpenRGB's cached active mode: {current_name!r}")
-
-            # Modes in order of preference
-            for preferred_mode in ('direct', 'custom', 'static'):
-                for mode in device.modes:
-                    if preferred_mode not in mode.name.lower():
-                        continue
-
-                    already_selected = current_mode is not None and mode.name == current_mode.name
-                    logger.warning(
-                        f"   → Asserting {mode.name!r} mode"
-                        f" (cached said {current_name!r}{', save=True' if save else ''})"
-                    )
-                    try:
-                        device.set_mode(mode, save=save)
-                    except Exception as e:
-                        # Not every controller implements SAVEMODE
-                        logger.warning(f"   ⚠️  save failed ({e}) — retrying without save")
-                        device.set_mode(mode)
-
-                    if not already_selected:
-                        time.sleep(0.2)  # let the mode switch settle
-                    logger.warning(f"   ✓ Mode set to {mode.name}")
-                    return
-
-            logger.warning(
-                f"   ⚠️  {device.name} has no Direct/Custom/Static mode — "
-                f"staying in {current_name!r}; colors may be ignored by the hardware"
-            )
-        except Exception as e:
-            # If mode switching fails, log but continue anyway
-            logger.warning(f"   ⚠️  Could not set mode: {e}")
+    def _set_direct_mode(self, device, save=False, force=False):
+        """Put a device into a directly-addressable mode. See assert_direct_mode()."""
+        assert_direct_mode(device, save=save, force=force)
 
     def reassert_colors(self):
         """
@@ -361,6 +352,10 @@ class RGBController:
         Net effect: a device with anything actively happening on it is left
         alone entirely; only devices that are fully idle get kept alive.
         """
+        with self.hw_lock:
+            return self._reassert_colors_locked()
+
+    def _reassert_colors_locked(self):
         self.ensure_connected()
         applied = 0
         for device_idx, device in enumerate(self.client.devices):
@@ -385,11 +380,20 @@ class RGBController:
             if actively_managed or not zone_colors:
                 continue
 
-            self._set_direct_mode(device)
+            # Re-sending the mode makes ASUS Aura blank its ARGB headers for a
+            # moment, and color writes that land during that reset are dropped
+            # — every 5s that showed up as fans flashing with whole sections
+            # dark. Rewriting the colors alone keeps the board under control,
+            # so only re-send the mode occasionally, and give it time to settle.
+            last = self._last_keepalive_mode.get(device.name, 0.0)
+            if (time.monotonic() - last) >= self._KEEPALIVE_MODE_INTERVAL:
+                self._set_direct_mode(device, force=True)
+                self._last_keepalive_mode[device.name] = time.monotonic()
+                time.sleep(self._MODE_SETTLE)
+
             for zone_idx, (r, g, b) in zone_colors.items():
-                device.zones[zone_idx].set_color(RGBColor(r, g, b))
+                device.zones[zone_idx].set_color(RGBColor(r, g, b), fast=True)
                 applied += 1
-            device.update()
 
         return applied
     
