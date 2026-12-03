@@ -9,7 +9,7 @@
 ## Installation (End Users)
 
 Download the build for your platform from the
-[latest release](https://github.com/gerp93/KVG_RGB/releases/latest) and run
+[latest release](https://github.com/kvgenius/KVG_RGB/releases/latest) and run
 it directly — no installer, no Python required:
 
 - **Windows** — `KVG_RGB-windows.exe`

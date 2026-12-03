@@ -111,6 +111,6 @@ with RGBController() as controller:
 
 ## Sharing Your Tool
 
-Point people at the [latest release](https://github.com/gerp93/KVG_RGB/releases/latest) —
+Point people at the [latest release](https://github.com/kvgenius/KVG_RGB/releases/latest) —
 CI builds and publishes the executable for Windows/macOS/Linux on every
 release. Recipients don't need Python or a build step.

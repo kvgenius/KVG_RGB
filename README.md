@@ -4,7 +4,7 @@
 
 A desktop app for controlling RGB devices via [OpenRGB](https://openrgb.org/) — color picker, per-zone control, effects, and zone resizing, in a native window. A full CLI is also available if you run it from source.
 
-This repo follows [KVG_Standards](https://github.com/gerp93/KVG_Standards) for theming, licensing, release/CI, update-check, and database-location conventions shared across gerp93's app repos.
+This repo follows [KVG_Standards](https://github.com/kvgenius/KVG_Standards) for theming, licensing, release/CI, update-check, and database-location conventions shared across gerp93's app repos.
 
 ## Quick Links
 
@@ -24,7 +24,7 @@ This repo follows [KVG_Standards](https://github.com/gerp93/KVG_Standards) for t
 
 ### For End Users (Recommended)
 
-Download the build for your platform from the [latest release](https://github.com/gerp93/KVG_RGB/releases/latest) and run it directly — no installer, no Python required:
+Download the build for your platform from the [latest release](https://github.com/kvgenius/KVG_RGB/releases/latest) and run it directly — no installer, no Python required:
 
 - **Windows** — `KVG_RGB-windows.exe`
 - **macOS** — `KVG_RGB-macos` (make it executable first: `chmod +x KVG_RGB-macos`)
@@ -70,7 +70,7 @@ The app checks for OpenRGB itself at startup and shows a clear message in the wi
 
 Launch it — double-click the executable, or `kvg-rgb gui` from source. Pick devices/zones on the right, colors and effects on the left. The ⚙️ **Settings** button (top right) covers:
 
-- **Theme** — pick from 14 [VisualAssault](https://github.com/gerp93/VisualAssault) themes
+- **Theme** — pick from 14 [VisualAssault](https://github.com/kvgenius/VisualAssault) themes
 - **Startup** — toggle launching KVG RGB when Windows starts
 - **Desktop Shortcut** — create/remove one
 - **Database Location** — relocate your data (e.g. into a synced folder)
@@ -159,7 +159,7 @@ The `--add-data` flags matter — PyInstaller doesn't auto-detect Flask's `templ
   - `cli.py` - Command-line interface
   - `database.py` / `paths.py` - SQLite persistence, relocatable via `kvg-dblocation`
   - `updater.py` - Self-update check via `kvg-updater`
-  - `static/vendor/` - Vendored [VisualAssault](https://github.com/gerp93/VisualAssault) theme CSS
+  - `static/vendor/` - Vendored [VisualAssault](https://github.com/kvgenius/VisualAssault) theme CSS
 - `requirements.txt` / `requirements-dev.txt` - Runtime / build dependencies
 - `.github/workflows/` - CI: `auto-release.yml` / `cut-release.yml` → KVG_Standards' `release-python-gui.yml`
 

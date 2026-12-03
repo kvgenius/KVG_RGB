@@ -196,7 +196,7 @@ If you want to verify there is no data exfiltration, you can inspect the source 
 
 ## 14. Contact & Attribution
 
-**Project Repository:** https://github.com/gerp93/KVG_RGB  
+**Project Repository:** https://github.com/kvgenius/KVG_RGB  
 **License:** MIT License  
 **Author:** gerp93
 
