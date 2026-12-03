@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 
 TARGET = Path(__file__).resolve().parent.parent / 'kvg_rgb' / 'static' / 'vendor' / 'visual-assault-themes.css'
-RAW_URL = 'https://raw.githubusercontent.com/gerp93/VisualAssault/{tag}/packages/css/themes.css'
+RAW_URL = 'https://raw.githubusercontent.com/kvgenius/VisualAssault/{tag}/packages/css/themes.css'
 
 
 def main():

@@ -1,7 +1,7 @@
 # Release Process Guide
 
 Releases are built and published by CI via
-[KVG_Standards](https://github.com/gerp93/KVG_Standards)' shared
+[KVG_Standards](https://github.com/kvgenius/KVG_Standards)' shared
 `release-python-gui.yml` workflow — there's no local `release.py` script to
 run anymore.
 

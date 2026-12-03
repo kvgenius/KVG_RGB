@@ -20,7 +20,7 @@ setup(
     long_description_content_type="text/markdown",
     author="KVG",
     author_email="",
-    url="https://github.com/gerp93/KVG_RGB",
+    url="https://github.com/kvgenius/KVG_RGB",
     license="AGPL-3.0-or-later",
     packages=find_packages(),
     include_package_data=True,  # Include non-Python files specified in MANIFEST.in
@@ -61,8 +61,8 @@ setup(
     ],
     keywords="rgb openrgb lighting led controller cli web-ui hardware",
     project_urls={
-        "Bug Reports": "https://github.com/gerp93/KVG_RGB/issues",
-        "Source": "https://github.com/gerp93/KVG_RGB",
-        "Documentation": "https://github.com/gerp93/KVG_RGB#readme",
+        "Bug Reports": "https://github.com/kvgenius/KVG_RGB/issues",
+        "Source": "https://github.com/kvgenius/KVG_RGB",
+        "Documentation": "https://github.com/kvgenius/KVG_RGB#readme",
     },
 )

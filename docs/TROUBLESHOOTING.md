@@ -34,7 +34,7 @@
 
 ## Something else
 
-Open an issue at [gerp93/KVG_RGB](https://github.com/gerp93/KVG_RGB/issues)
+Open an issue at [kvgenius/KVG_RGB](https://github.com/kvgenius/KVG_RGB/issues)
 with what you were doing and the console output if you have it (run
 `kvg-rgb web` instead of `kvg-rgb gui` to see live console logs alongside
 the UI).
